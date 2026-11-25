@@ -414,6 +414,20 @@ Full suite, 205 formulas:
 +29 exact, +27 OOD-OK, +23 structure-OK. The false-exact rate rises from
 1.9% to 3.4%, almost entirely the one-sided-domain class described below.
 
+Production check, specialist path with every phase enabled
+(`--specialist-regressor --specialist-full`, `curve_classifier_multi.pt`):
+current code scores 187/205 (596 pts, 96.9%) against the archived
+`results/s9_groupC` run at 189/205 (598 pts, 97.2%). Strict analysis is
+better on the current run: 9 false EXACT vs 12, 195 structure-OK vs 193.
+Per formula it gains one machine-exact fit (`sin(x)*cos(2*x)+x`, 1.2e-31)
+and loses three sub-`1e-6` fits (`0.3*x*sin(2*pi*x)`, `sin(pi*x)/(pi*x)`,
+`exp(-x)*(sin(x)+cos(x))`), which is consistent with evolution search
+variance near the benchmark wall rather than a mechanism regression. Note
+that the specialist path always uses guided evolution internally; the
+`--with-evolution` flag only affects the non-specialist hybrid path, where
+it runs a full island model on every miss (570x376 on a single hard
+formula) and is far slower.
+
 On the held-out set the false-exact rate rises from 2/114 to 9/114.
 Classified: five are
 one-sided-domain ambiguities (`x` and `|x|` are identical on `x > 0`, so the
