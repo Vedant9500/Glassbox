@@ -195,6 +195,14 @@ static Eigen::ArrayXd evaluate_parse_node_exact(
                 // §3.367: exact sign of the evaluated argument.
                 out = child(left_ptr).sign();
                 break;
+            default:
+                // §3.429: an unhandled node type must not silently reuse the
+                // stale arena buffer from a previous formula. Fail loudly as
+                // NaN (the caller treats it as an invalid score) if the enum
+                // grows without this switch being updated.
+                out = Eigen::ArrayXd::Constant(
+                    num_samples, std::numeric_limits<double>::quiet_NaN());
+                break;
         }
 
         slot_of.emplace(p, slot);
@@ -1557,6 +1565,19 @@ static py::tuple refine_frequencies_wrapper(
     auto y_arr_c = ensure_f64_c(y_arr);
     auto x_buf = x_arr_c.request();
     auto y_buf = y_arr_c.request();
+    // §3.429: validate rank/shape before Eigen mapping. refine_*_cpp builds an
+    // n=x.size() design matrix and solves it against y, so a length mismatch
+    // (previously unvalidated) drove the QR solve out of bounds and aborted
+    // the interpreter. 2D inputs were silently flattened.
+    if (x_buf.ndim != 1 || y_buf.ndim != 1) {
+        throw std::invalid_argument("x and y must be 1D arrays");
+    }
+    if (x_buf.size != y_buf.size) {
+        throw std::invalid_argument("x and y lengths must match");
+    }
+    if (x_buf.size == 0) {
+        throw std::invalid_argument("x and y must be non-empty");
+    }
     // P-89: own the refinement inputs before dropping the GIL. Mapping the
     // NumPy buffers directly (the previous form) is only safe while the GIL is
     // held — another Python thread could resize or free the arrays mid-solve.
@@ -1599,6 +1620,16 @@ static py::tuple refine_powers_model_wrapper(
     auto y_arr_c = ensure_f64_c(y_arr);
     auto x_buf = x_arr_c.request();
     auto y_buf = y_arr_c.request();
+    // §3.429: rank/shape validation (see refine_frequencies_wrapper).
+    if (x_buf.ndim != 1 || y_buf.ndim != 1) {
+        throw std::invalid_argument("x and y must be 1D arrays");
+    }
+    if (x_buf.size != y_buf.size) {
+        throw std::invalid_argument("x and y lengths must match");
+    }
+    if (x_buf.size == 0) {
+        throw std::invalid_argument("x and y must be non-empty");
+    }
     // P-89: owned inputs — the GIL is released around the solver below.
     const Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(
         static_cast<const double*>(x_buf.ptr), x_buf.size).eval();
@@ -1652,6 +1683,16 @@ static py::dict refine_periodic_rational_wrapper(
     auto y_arr_c = ensure_f64_c(y_arr);
     auto x_buf = x_arr_c.request();
     auto y_buf = y_arr_c.request();
+    // §3.429: rank/shape validation (see refine_frequencies_wrapper).
+    if (x_buf.ndim != 1 || y_buf.ndim != 1) {
+        throw std::invalid_argument("x and y must be 1D arrays");
+    }
+    if (x_buf.size != y_buf.size) {
+        throw std::invalid_argument("x and y lengths must match");
+    }
+    if (x_buf.size == 0) {
+        throw std::invalid_argument("x and y must be non-empty");
+    }
     // P-89: owned inputs — the GIL is released around the solver below.
     const Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(
         static_cast<const double*>(x_buf.ptr), x_buf.size).eval();
@@ -1990,6 +2031,21 @@ static std::string reduce_formula_noise_wrapper(
     double holdout_fraction = 0.0,
     double relative_slack = 0.10
 ) {
+    auto y_contig = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(y_array);
+    if (!y_contig) {
+        throw std::runtime_error("y must be convertible to a contiguous float64 array");
+    }
+    auto y_buf = y_contig.request();
+    // §3.429: require 1D y and 1D X entries with matching lengths. Previously
+    // X entries were mapped purely by size, so a short/long feature silently
+    // produced a degenerate reduction ("0") instead of an error — inconsistent
+    // with eval_formula_exact's §3.313/§3.314 contract.
+    if (y_buf.ndim != 1) {
+        throw std::invalid_argument("y must be a 1D array for reduce_formula_noise");
+    }
+    double* y_ptr = static_cast<double*>(y_buf.ptr);
+    Eigen::Map<Eigen::ArrayXd> y(y_ptr, y_buf.size);
+
     std::vector<Eigen::ArrayXd> X;
     for (auto item : X_list) {
         auto arr = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(item);
@@ -1997,18 +2053,16 @@ static std::string reduce_formula_noise_wrapper(
             throw std::runtime_error("X_list entries must be convertible to contiguous float64 arrays");
         }
         auto buf = arr.request();
+        if (buf.ndim != 1) {
+            throw std::invalid_argument("X_list entries must be 1D arrays");
+        }
+        if (buf.size != y_buf.size) {
+            throw std::invalid_argument("X_list entry length must match y");
+        }
         double* ptr = static_cast<double*>(buf.ptr);
         X.emplace_back(Eigen::Map<Eigen::ArrayXd>(ptr, buf.size));
     }
     
-    auto y_contig = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(y_array);
-    if (!y_contig) {
-        throw std::runtime_error("y must be convertible to a contiguous float64 array");
-    }
-    auto y_buf = y_contig.request();
-    double* y_ptr = static_cast<double*>(y_buf.ptr);
-    Eigen::Map<Eigen::ArrayXd> y(y_ptr, y_buf.size);
-
     const Eigen::ArrayXd* w_ptr = nullptr;
     Eigen::ArrayXd w_owned;
     if (!y_weights.is_none()) {
