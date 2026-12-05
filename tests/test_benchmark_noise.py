@@ -289,7 +289,11 @@ def test_protocol_parallel_jobs_match_sequential_order():
     factory_kwargs = {
         "generations": 5,
         "population_size": 10,
-        "timeout": 5.0,
+        # Generous fit budget: the parallel case runs two process workers, and
+        # a 5s budget was hit under full-suite CPU load, making one side fall
+        # back and breaking the sequential/parallel formula comparison. The
+        # fits are sub-second when idle, so this only removes load sensitivity.
+        "timeout": 30.0,
         "allow_stub": True,
         "ablation": "full",
         "blackbox_protocol": False,
