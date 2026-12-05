@@ -3305,6 +3305,12 @@ private:
     
     // Fast analytical solver for linear weights (used during evolution)
     void refine_constants(IndividualGraph& ind) {
+        // §3.354: island initialization/reproduction calls this on fresh OpenMP
+        // workers before evaluate_fitness_with_penalty has seeded their TLS.
+        // Bind the engine temperature up front so the direct evaluate_graph_cached
+        // below (which feeds the output-weight solve) matches config, not the
+        // process default left by another engine.
+        ScopedArithmeticTemperature temp_guard(config_.arithmetic_temperature);
         int n_samples = static_cast<int>(y_.size());
         
         std::vector<Eigen::ArrayXd> cache;
@@ -3975,6 +3981,11 @@ private:
 
     // Entry point: prefer LM-style optimizer, fallback to Adam if requested.
     void refine_inner_params(IndividualGraph& ind) {
+        // §3.354: both optimizers evaluate the graph directly (FD probes / LM
+        // residuals) and run on island workers outside evaluate_fitness_with_penalty,
+        // so bind the engine temperature here instead of inheriting the global
+        // default.
+        ScopedArithmeticTemperature temp_guard(config_.arithmetic_temperature);
         if (config_.use_lm_inner_optimizer) {
             const bool lm_ok = refine_inner_params_lm(ind);
             if (!lm_ok && config_.lm_fallback_to_adam) {
@@ -3993,6 +4004,12 @@ private:
     // never merged here (see the active-weight gates below).
     // This catches x == (x+x)/2 == (x+x+x)/3 etc. at the output layer.
     void cleanup_graph(IndividualGraph& ind) {
+        // §3.354: cleanup/snapping evaluate and refit directly on the calling
+        // thread. In island mode that is the parent thread after the parallel
+        // region, whose TLS may never have been seeded by a fitness call; bind
+        // the engine temperature so snapping trials do not run at another
+        // engine's process default.
+        ScopedArithmeticTemperature temp_guard(config_.arithmetic_temperature);
         if (ind.nodes.empty()) return;
         // §3.238/§3.239: the passes below assume bottom-up topology and
         // valid children. Never silently repair invalid graphs (no

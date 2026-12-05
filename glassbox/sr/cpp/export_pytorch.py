@@ -14,6 +14,26 @@ from torch import nn
 from glassbox.sr.cpp import graph_enums as _ge
 
 
+class _StraightThroughSign(torch.autograd.Function):
+    """§3.348: ``sign(y)`` whose backward is the identity.
+
+    ``torch.sign`` has a zero derivative everywhere (and ``abs`` is kinked at
+    zero), so the protected-division port ``x*sign(y)/(|y|+eps)`` had a dead
+    gradient with respect to the right child at exactly ``y=0`` even though the
+    forward value jumps sign there. The straight-through surrogate keeps the
+    forward value bit-identical (``torch.sign``) but lets the right child carry
+    gradient through the division singularity during training.
+    """
+
+    @staticmethod
+    def forward(ctx, x):  # noqa: D401 - autograd signature
+        return torch.sign(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output
+
+
 class CppGraphModule(nn.Module):
     """Reconstructs a C++ AST graph as a PyTorch nn.Module.
 
@@ -278,15 +298,14 @@ class CppGraphModule(nn.Module):
                     )
                     out = torch.clamp(out, -1e6, 1e6)
                 elif binary_op == self.BINARY_DIVISION:
-                    # §3.348: protected division x/(|y|+1e-6)*sign(y). Note
-                    # for training consumers: autograd's d/dy flows only
-                    # through the denominator (sign' = 0), so the gradient
-                    # wrt the right child vanishes at y=0 even though the
-                    # forward value swings sign there. C++ never assumes this
-                    # gradient is useful; keep trainable structure away from
-                    # exact-zero denominators or use output-only training.
+                    # §3.348: protected division x/(|y|+1e-6)*sign(y). The
+                    # straight-through sign has identity backward, so d/dy no
+                    # longer vanishes at exactly y=0 (autograd's abs/sign both
+                    # report zero there). Forward stays bit-identical to C++.
                     out = (
-                        left_val / (torch.abs(right_val) + 1e-6) * torch.sign(right_val)
+                        left_val
+                        / (torch.abs(right_val) + 1e-6)
+                        * _StraightThroughSign.apply(right_val)
                     )
                     out = torch.clamp(out, -1e6, 1e6)
                 elif binary_op == self.BINARY_AGGREGATION:

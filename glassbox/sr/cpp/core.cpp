@@ -1039,8 +1039,13 @@ static py::dict run_evolution_cpp(
             continue;
         }
         // §3.297: merge near-collinear active output roots before insertion.
-        seed_collinear_weights_merged += sr::dedupe_collinear_output_columns(
-            g, X, static_cast<int>(y_buf.size));
+        // §3.354: this evaluates the graph, so bind the run's configured
+        // temperature instead of the process default left by another engine.
+        {
+            sr::ScopedArithmeticTemperature scoped_seed_temp(arithmetic_temperature);
+            seed_collinear_weights_merged += sr::dedupe_collinear_output_columns(
+                g, X, static_cast<int>(y_buf.size));
+        }
         cpp_seed_graphs.push_back(std::move(g));
         } catch (const std::exception&) {
             // §3.9: non-finite seed params / malformed seed dicts count as
@@ -2345,6 +2350,11 @@ PYBIND11_MODULE(_core, m) {
                   X.emplace_back(Eigen::Map<Eigen::ArrayXd>(ptr, buf.size));
                   num_samples = static_cast<int>(buf.size);
               }
+              // §3.354: seed preprocessing must not depend on the last engine's
+              // published temperature. Evaluate at the canonical default so the
+              // standalone helper is order-independent (the engine path binds
+              // its own configured temperature around the same call).
+              sr::ScopedArithmeticTemperature scoped_seed_temp(5.0);
               const int merged = sr::dedupe_collinear_output_columns(ig, X, num_samples);
               py::dict out;
               py::list wlist;

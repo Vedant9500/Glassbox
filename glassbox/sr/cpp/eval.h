@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <limits>
 #include <string>
 #include <vector>
@@ -192,6 +193,23 @@ constexpr size_t kMaxFormatNodeVisits = 65536;
 // Evaluates the output of a single graph given feature columns X
 enum class EvalPolicy { Simple, CacheOut, SharedCache, Partial };
 
+// §3.356: the Simple-policy scratch arena is shared by every evaluation on a
+// thread, so a nested Simple evaluation (outer `get_child` still holding a
+// column view while an inner call runs) would overwrite the outer frame's
+// columns. Keep one arena per nesting depth instead: a nested call takes the
+// next slot, and slots are reused across calls so P-44's no-allocation fast
+// path is preserved. A deque is used because it keeps references stable when
+// a deeper slot is appended while an outer frame still holds one.
+inline std::deque<Eigen::ArrayXXd>& simple_arena_pool() {
+    thread_local std::deque<Eigen::ArrayXXd> pool;
+    return pool;
+}
+
+inline int& simple_arena_depth() {
+    thread_local int depth = 0;
+    return depth;
+}
+
 template<EvalPolicy Policy>
 inline Eigen::ArrayXd evaluate_graph_impl(
     const IndividualGraph& graph,
@@ -231,9 +249,28 @@ inline Eigen::ArrayXd evaluate_graph_impl(
         node_hashes.resize(graph.nodes.size(), 0);
     }
 
-    // Per-thread scratch for Simple policy (TLS; not process-global).
-    thread_local Eigen::ArrayXXd arena;
+    // §3.356: acquire the arena slot for this nesting depth. The guard restores
+    // the previous depth on every exit path (including the early Partial
+    // return below), so a nested call can never leave the counter advanced.
+    // Cache policies compile the guard down to a no-op.
+    struct ArenaDepthGuard {
+        int saved;
+        ~ArenaDepthGuard() {
+            if constexpr (Policy == EvalPolicy::Simple) {
+                simple_arena_depth() = saved;
+            }
+        }
+    } arena_depth_guard{
+        Policy == EvalPolicy::Simple ? simple_arena_depth() : 0};
+    Eigen::ArrayXXd* arena_ptr = nullptr;
     if constexpr (Policy == EvalPolicy::Simple) {
+        auto& pool = simple_arena_pool();
+        const int depth = simple_arena_depth();
+        simple_arena_depth() = depth + 1;
+        if (static_cast<std::size_t>(depth) >= pool.size()) {
+            pool.emplace_back();
+        }
+        auto& arena = pool[static_cast<std::size_t>(depth)];
         const int n_nodes = static_cast<int>(graph.nodes.size());
         const int need_cols = std::max(n_nodes, 64);
         // S5-11: grow as needed; shrink when sample count drops a lot (avoid sticky huge arena).
@@ -242,6 +279,7 @@ inline Eigen::ArrayXd evaluate_graph_impl(
         } else if (arena.rows() > 0 && num_samples > 0 && arena.rows() > num_samples * 4) {
             arena.resize(num_samples, arena.cols());
         }
+        arena_ptr = &arena;
     }
 
     for (size_t i = 0; i < graph.nodes.size(); ++i) {
@@ -296,7 +334,7 @@ inline Eigen::ArrayXd evaluate_graph_impl(
         // Simple path: arena column expression; cache paths: const ArrayXd&.
         auto get_child = [&](int idx) -> decltype(auto) {
             if constexpr (Policy == EvalPolicy::Simple) {
-                return arena.col(idx);
+                return arena_ptr->col(idx);
             } else {
                 return (*cache_out)[static_cast<size_t>(idx)];
             }
@@ -431,7 +469,7 @@ inline Eigen::ArrayXd evaluate_graph_impl(
         }
         
         if constexpr (Policy == EvalPolicy::Simple) {
-            arena.col(i) = val;
+            arena_ptr->col(i) = val;
         } else {
             (*cache_out)[i] = std::move(val);
         }
@@ -475,7 +513,7 @@ inline Eigen::ArrayXd evaluate_graph_impl(
     for (size_t i = 0; i < graph.output_weights.size() && i < graph.nodes.size(); ++i) {
         if (std::abs(graph.output_weights[i]) > kOutputWeightActive) {
             if constexpr (Policy == EvalPolicy::Simple) {
-                final_output += graph.output_weights[i] * arena.col(i);
+                final_output += graph.output_weights[i] * arena_ptr->col(i);
             } else {
                 final_output += graph.output_weights[i] * (*cache_out)[i];
             }
