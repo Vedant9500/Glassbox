@@ -170,11 +170,15 @@ struct EvolutionConfig {
     double restart_fraction = 0.2;
     double post_restart_mutation_boost = 1.25;
 
-    // Classifier priors: probability weights for
-    // [Periodic, Power, IntPow, Exp, Log].
-    // Legacy 4-slot priors [Periodic, Power, Exp, Log] are supported.
-    // Empty = uniform sampling. Non-empty = sample proportionally.
-    std::vector<double> op_priors; // e.g. {0.8, 0.08, 0.02, 0.05, 0.05}
+    // Classifier priors: probability weights in native UnaryOp enum order
+    // [Periodic, Power, IntPow, Exp, Log, Abs] (§3.278/§3.279). Legacy
+    // shorter vectors are expanded in the engine constructor: 4 slots
+    // [Periodic, Power, Exp, Log] split Power 75/25 into Power/IntPow, and
+    // a missing Abs slot defaults to 0.0 (seeds/simplify can still add Abs).
+    // Callers that need a different Power/IntPow ratio or nonzero Abs mass
+    // must pass the full 6-slot form. Empty = uniform sampling.
+    // Non-empty = sample proportionally.
+    std::vector<double> op_priors; // e.g. {0.8, 0.06, 0.02, 0.02, 0.05, 0.05}
     std::vector<int> allowed_unary_ops;
     // Binary priors: [Arithmetic, Division, Aggregation].
     // Empty = use the built-in defaults.
@@ -3566,16 +3570,17 @@ private:
     // Optimizes unary {p, omega, phi} while analytically refitting output
     // weights for each trial point (variable projection style).
     bool refine_inner_params_lm(IndividualGraph& ind) {
-        // §3.364 objective semantics: the LM direction is a raw-residual
-        // Gauss-Newton proposal — FD/varpro Jacobians differentiate the raw
-        // residual vector, and solve_output_weights may hard-prune
-        // coefficients (a non-smooth jump) inside evaluate_residual. The
-        // ACCEPTANCE gate below compares only the configured objective
-        // (trial_mse < base_mse, both from evaluate_residual), so a step is
-        // never kept unless the exact accepted objective improves; prune
-        // jumps and robust-mode direction/objective mismatch can only waste
-        // iterations (bounded by lm_max_iterations), never corrupt the
-        // Champion. In MSE mode direction and objective coincide exactly.
+        // §3.364: one frozen-weight quadratic map per iteration drives the
+        // varpro projection, both Jacobian branches (analytical and FD
+        // probes refit under the same frozen ridge — no pruning flips) and
+        // the gradient; the weights are the acceptance objective's IRLS
+        // weights at the base residual (sample weights × robust weight,
+        // trimmed keep-set included). The ACCEPTANCE gate below still
+        // compares only the exact configured objective (trial_mse <
+        // base_mse, both from evaluate_residual with its robust/pruned
+        // refit), so a step is never kept unless that objective improves.
+        // In unweighted MSE mode every weight is 1 and the map reduces to
+        // the previous raw-residual GN step exactly.
         if (ind.nodes.empty()) return false;
         const int n_samples = static_cast<int>(y_.size());
         if (n_samples <= 0) return false;
@@ -3628,6 +3633,80 @@ private:
                 *residual_out = residual.matrix();
             }
             return mse;
+        };
+
+        // §3.364: frozen per-iteration row weights (sqrt scale) shared by
+        // the varpro projection, both Jacobian branches and the gradient.
+        // Mirrors the acceptance objective's derivative weights at the base
+        // residual: sample weights × robust IRLS weight (Huber min(1,d/|r|),
+        // Student-t 1/(1+(r/s)^2), TrimmedMse the exact residual_mse
+        // keep-set). Degenerate totals fall back to the unweighted map.
+        auto frozen_sqrt_weights = [&](const Eigen::VectorXd& rvec) -> Eigen::VectorXd {
+            const int n = n_samples;
+            Eigen::VectorXd sw = Eigen::VectorXd::Ones(n);
+            Eigen::ArrayXd base_w = Eigen::ArrayXd::Ones(n);
+            if (has_y_weights_ && y_weights_.size() == n) base_w = y_weights_;
+            Eigen::ArrayXd rw = Eigen::ArrayXd::Ones(n);
+            const Eigen::ArrayXd resid = rvec.array();
+            if (config_.loss_mode == LossMode::Huber) {
+                double d = config_.huber_delta;
+                if (!(d > 0.0) || !std::isfinite(d)) d = mad_scale(resid);
+                d = std::max(d, 1e-12);
+                for (int i = 0; i < n; ++i) {
+                    double a = std::abs(resid(i));
+                    rw(i) = (a <= d || a < 1e-15) ? 1.0 : (d / a);
+                }
+            } else if (config_.loss_mode == LossMode::TrimmedMse) {
+                const Eigen::ArrayXd sq = resid.square();
+                const double frac = std::clamp(config_.trim_fraction, 0.0, 0.45);
+                std::vector<int> order(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
+                if (has_y_weights_ && y_weights_.size() == n) {
+                    std::sort(order.begin(), order.end(),
+                              [&](int a, int b) { return sq(a) < sq(b); });
+                    double w_total = 0.0;
+                    for (int i = 0; i < n; ++i) {
+                        double w = y_weights_(i);
+                        if (std::isfinite(w) && w > 0.0) w_total += w;
+                    }
+                    if (w_total > 0.0) {
+                        // Mirror residual_mse's by-mass keep rule exactly.
+                        const double keep_mass = w_total * (1.0 - frac);
+                        double den = 0.0;
+                        for (int k = 0; k < n; ++k) {
+                            const int i = order[static_cast<size_t>(k)];
+                            const double w = y_weights_(i);
+                            if (!std::isfinite(w) || w <= 0.0) { rw(i) = 0.0; continue; }
+                            if (den + w > keep_mass && den > 0.0) {
+                                for (int kk = k; kk < n; ++kk)
+                                    rw(order[static_cast<size_t>(kk)]) = 0.0;
+                                break;
+                            }
+                            den += w;
+                        }
+                    }
+                } else {
+                    const int keep =
+                        std::max(1, static_cast<int>(std::llround(n * (1.0 - frac))));
+                    std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                                      [&](int a, int b) { return sq(a) < sq(b); });
+                    for (int k = keep; k < n; ++k) rw(order[static_cast<size_t>(k)]) = 0.0;
+                }
+            } else if (config_.loss_mode == LossMode::StudentT) {
+                double s = config_.huber_delta;
+                if (!(s > 0.0) || !std::isfinite(s)) s = mad_scale(resid);
+                s = std::max(s, 1e-12);
+                for (int i = 0; i < n; ++i) {
+                    const double z = resid(i) / s;
+                    rw(i) = 1.0 / (1.0 + z * z);
+                }
+            }
+            const Eigen::ArrayXd w = base_w * rw;
+            if (!(w.sum() > 0.0) || !w.isFinite().all()) {
+                return sw;  // degenerate weights: legacy unweighted map
+            }
+            const Eigen::ArrayXd sqrt_arr = w.sqrt();
+            return sqrt_arr.matrix();
         };
 
         Eigen::VectorXd theta = pack_params(ind);
@@ -3689,6 +3768,9 @@ private:
             std::vector<Eigen::ArrayXd> cache;
             Eigen::VectorXd base_w;
             Eigen::VectorXd residual;
+            // §3.364: frozen sqrt row weights for this base state (shared by
+            // the projection, Jacobians, FD refits and the gradient).
+            Eigen::VectorXd sqrt_w;
             double base_mse = std::numeric_limits<double>::infinity();
             Eigen::MatrixXd A;
             Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr;
@@ -3745,34 +3827,46 @@ private:
             if (!cache_hit) {
                 std::vector<Eigen::ArrayXd> base_cache;
                 evaluate_graph(base_graph, X_, n_samples, base_cache);
-                
-                DifferentialGramian dg;
-                dg.initialize(base_cache, y_, has_y_weights_ ? y_weights_ : Eigen::ArrayXd());
-                
-                Eigen::VectorXd r;
-                double base_mse = evaluate_residual(base_graph, &r);
-                Eigen::VectorXd base_w;
-                bool ok = std::isfinite(base_mse) && dg.solve_ridge(1e-4, base_w);
-                if (!ok) {
+
+                Eigen::VectorXd r_true;
+                double base_mse = evaluate_residual(base_graph, &r_true);
+                if (!std::isfinite(base_mse)) {
                     lambda *= 10.0;
                     continue;
                 }
+                // §3.364: frozen-weight varpro map. Base weights, the
+                // projection below and the GN gradient all use this one
+                // weighting (see header comment); evaluate_residual above
+                // remains authoritative for the acceptance objective.
+                const Eigen::VectorXd sqrt_w = frozen_sqrt_weights(r_true);
                 int n_features = static_cast<int>(base_cache.size());
                 // Build A matrix for the VARPRO projection step.
                 Eigen::MatrixXd A(n_samples, n_features + 1);
                 for (int i = 0; i < n_features; ++i) A.col(i) = base_cache[i].matrix();
                 A.col(n_features).setOnes();
-                // Precompute the projection factorization:
-                // v - A * (A^T A + lambda I)^{-1} A^T * v
-                Eigen::MatrixXd G_ridge = A.transpose() * A;
+                const Eigen::MatrixXd Aw = sqrt_w.asDiagonal() * A;
+                const Eigen::VectorXd yw = sqrt_w.cwiseProduct(y_.matrix());
+                Eigen::MatrixXd G_ridge = Aw.transpose() * Aw;
                 G_ridge.diagonal().array() += 1e-4;
+                Eigen::VectorXd base_w =
+                    G_ridge.colPivHouseholderQr().solve(Aw.transpose() * yw);
+                if (!base_w.allFinite()) {
+                    lambda *= 10.0;
+                    continue;
+                }
+                // Precompute the projection factorization:
+                // v - Aw * (Aw^T Aw + lambda I)^{-1} Aw^T * v
                 lm_cache.qr.compute(G_ridge);
+                // Frozen-map residual: consistent with the coefficient map
+                // both Jacobian branches differentiate.
+                Eigen::VectorXd rho = Aw * base_w - yw;
 
                 lm_cache.cache = std::move(base_cache);
                 lm_cache.base_w = std::move(base_w);
-                lm_cache.residual = std::move(r);
+                lm_cache.residual = std::move(rho);
+                lm_cache.sqrt_w = sqrt_w;
                 lm_cache.base_mse = base_mse;
-                lm_cache.A = std::move(A);
+                lm_cache.A = std::move(Aw);
                 lm_cache.sig = sig;
                 lm_cache.valid = true;
             }
@@ -3847,20 +3941,33 @@ private:
                         } else {
                             evaluate_graph(base_graph, X_, n_samples, fd_cache);
                         }
-                        if (!solve_output_weights(base_graph, fd_cache)) {
+                        // §3.364: refit under the iteration's frozen-weight
+                        // ridge map (same map as the analytical branch). The
+                        // old per-probe solve_output_weights refit could flip
+                        // coefficient pruning between the +eps/-eps probes,
+                        // injecting a discontinuity into the FD Jacobian.
+                        const int n_fd_features = static_cast<int>(fd_cache.size());
+                        Eigen::MatrixXd A_fd(n_samples, n_fd_features + 1);
+                        for (int f = 0; f < n_fd_features; ++f) {
+                            if (fd_cache[f].size() == n_samples && fd_cache[f].isFinite().all()) {
+                                A_fd.col(f) = fd_cache[f].matrix();
+                            } else {
+                                A_fd.col(f).setZero();
+                            }
+                        }
+                        A_fd.col(n_fd_features).setOnes();
+                        const Eigen::VectorXd& sqrt_w = lm_cache.sqrt_w;
+                        const Eigen::MatrixXd Aw_fd = sqrt_w.asDiagonal() * A_fd;
+                        Eigen::MatrixXd G_fd = Aw_fd.transpose() * Aw_fd;
+                        G_fd.diagonal().array() += 1e-4;
+                        const Eigen::VectorXd yw_fd = sqrt_w.cwiseProduct(y_.matrix());
+                        Eigen::VectorXd w_fd =
+                            G_fd.colPivHouseholderQr().solve(Aw_fd.transpose() * yw_fd);
+                        if (!w_fd.allFinite()) {
                             out.resize(0);
                             return;
                         }
-                        Eigen::ArrayXd pred = Eigen::ArrayXd::Constant(
-                            n_samples, base_graph.output_bias);
-                        for (std::size_t f = 0;
-                             f < base_graph.output_weights.size() && f < fd_cache.size();
-                             ++f) {
-                            if (std::abs(base_graph.output_weights[f]) > 1e-12) {
-                                pred += base_graph.output_weights[f] * fd_cache[f];
-                            }
-                        }
-                        out = (pred - y_).matrix();
+                        out = Aw_fd * w_fd - yw_fd;
                     };
                     double* params[3] = {&mut_node.p, &mut_node.omega, &mut_node.phi};
                     for (int pi = 0; pi < 3; ++pi) {
@@ -3917,7 +4024,11 @@ private:
 
                 Eigen::ArrayXd* derivs[3] = {&df_dp, &df_domega, &df_dphi};
                 for (int pi = 0; pi < 3; ++pi) {
-                    Eigen::VectorXd dAw = ((*derivs[pi]) * wi).matrix();
+                    // §3.364: row-weight the derivative so the analytical
+                    // branch differentiates the same frozen-weight map as
+                    // the FD probes (lm_cache.A/qr are the weighted forms).
+                    Eigen::VectorXd dAw = (((*derivs[pi]) * wi).matrix())
+                                              .cwiseProduct(lm_cache.sqrt_w);
                     
                     // Varpro correction projection v = dAw - A * (A^T A + \lambda I)^{-1} A^T * dAw
                     Eigen::VectorXd AtdAw = A.transpose() * dAw;

@@ -599,6 +599,9 @@ static py::dict run_evolution_cpp(
     double explorer_fraction = 0.2,
     // P-04 test hook: force the FD-Adam inner optimizer (default LM).
     bool use_lm_inner_optimizer = true,
+    // §3.364 test hook: disable the Adam rescue so LM-only refinement
+    // behavior (weighted/frozen objective consistency) is observable.
+    bool lm_fallback_to_adam = true,
     py::list macro_mode_weights = py::list(),
     // §3.298-§3.300: gate-mode priors [add, mul, soft_div, sub] and per-island
     // variants (product/rational islands). Separate from binary_op_priors.
@@ -1204,6 +1207,8 @@ static py::dict run_evolution_cpp(
     config.explorer_fraction = std::clamp(explorer_fraction, 0.0, 0.9);
     // P-04: optional override for tests / experiments (engine default true).
     config.use_lm_inner_optimizer = use_lm_inner_optimizer;
+    // §3.364: optional override for tests / experiments (engine default true).
+    config.lm_fallback_to_adam = lm_fallback_to_adam;
     // M-248: macro weight entries the engine clamp zeroes (see below).
     int macro_weights_clamped = 0;
     {
@@ -2182,6 +2187,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("crossover_rate")=0.3,
           py::arg("explorer_fraction")=0.2,
           py::arg("use_lm_inner_optimizer")=true,
+          py::arg("lm_fallback_to_adam")=true,
           py::arg("macro_mode_weights")=py::list(),
           py::arg("gate_mode_priors")=py::list(),
           py::arg("multi_gate_mode_priors")=py::list(),

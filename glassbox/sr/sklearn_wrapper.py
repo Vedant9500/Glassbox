@@ -1156,6 +1156,35 @@ def _robust_loss(
     return float(np.sum(w * loss) / float(np.sum(w)))
 
 
+def _cpp_op_priors_from_proposer(operator_priors: dict) -> list[float]:
+    """Build the native 6-slot unary-op prior vector from a proposer payload.
+
+    Slot order matches the native ``UnaryOp`` enum:
+    [Periodic, Power, IntPow, Exp, Log, Abs] (§3.278/§3.279).
+
+    Legacy payloads without an explicit ``int_pow`` entry keep the historical
+    behavior bit-for-bit: their ``power`` mass is split 75% continuous Power /
+    25% IntPow (the old 4-slot expansion). Payloads that *do* provide
+    ``int_pow`` and/or ``abs`` have those entries honored exactly — previously
+    this wrapper summed power+int_pow into a single slot (letting the native
+    fixed 75/25 split silently reinterpret the proposer's intended ratio)
+    and dropped Abs entirely (the native side appended a hard 0.0).
+    """
+    pp = operator_priors or {}
+    periodic = float(pp.get("periodic", 0.8))
+    power_raw = float(pp.get("power", 0.08))
+    if "int_pow" in pp:
+        power = power_raw
+        int_pow = float(pp.get("int_pow", 0.0))
+    else:
+        power = 0.75 * power_raw
+        int_pow = 0.25 * power_raw
+    exp = float(pp.get("exp", 0.02))
+    log = float(pp.get("log", 0.05))
+    abs_prior = float(pp.get("abs", 0.0))
+    return [periodic, power, int_pow, exp, log, abs_prior]
+
+
 # Path setup (repo + scripts for optional helpers; C++ via glassbox.sr.cpp loader)
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
@@ -11747,13 +11776,9 @@ class GlassboxRegressor(BaseEstimator, RegressorMixin):
                         if proposer_payload.get("valid"):
                             pp = proposer_payload.get("operator_priors", {})
                             if pp:
-                                # Order: periodic, power, exp, log
-                                cpp_op_priors = [
-                                    pp.get("periodic", 0.8),
-                                    pp.get("power", 0.08) + pp.get("int_pow", 0.0),
-                                    pp.get("exp", 0.02),
-                                    pp.get("log", 0.05),
-                                ]
+                                # 6-slot [Periodic, Power, IntPow, Exp, Log, Abs]
+                                # (§3.278/§3.279: explicit int_pow/abs slots).
+                                cpp_op_priors = _cpp_op_priors_from_proposer(pp)
 
                         build_seed_graphs_from_candidates_fn = None
                         try:
